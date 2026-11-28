@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from fastapi.testclient import TestClient
 
 from app.main import create_app
@@ -71,3 +73,38 @@ def test_models_and_stats_endpoints(model_dir):
         st = c.get("/stats").json()
         assert st["used_bytes"] == listing[0]["size_bytes"]
         assert st["memory_limit_bytes"] == 1 << 20
+
+
+def test_concurrent_waiters_all_succeed_after_cold_load(model_dir):
+    """End-to-end handoff: concurrent requests sharing one cold load must all
+    infer with the loaded weights instead of racing into 503."""
+    size = write_model(model_dir, "a")
+    # Only one model fits, so any eviction of a would surface as a reload or
+    # an error; the waiters must still all succeed.
+    with make_client(model_dir, limit=2 * size - 1) as c:
+        results = []
+        errors = []
+
+        def call():
+            r = c.post(
+                "/infer", json={"model": "a", "features": [0.0] * 8}
+            )
+            if r.status_code == 200:
+                results.append(r.json())
+            else:
+                errors.append((r.status_code, r.text))
+
+        threads = [threading.Thread(target=call) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == [], f"no waiter may receive an error: {errors}"
+        assert len(results) == 8
+        assert all(body["model"] == "a" for body in results)
+
+        st = c.get("/stats").json()
+        assert st["used_bytes"] == size
+        assert st["reserved_bytes"] == 0
+        assert st["resident_models"][0]["inflight"] == 0

@@ -5,10 +5,15 @@ Responsibilities
 * Load NumPy weight files (``.npz``) from a local directory on demand.
 * Account both *resident* and *loading* models against a configurable
   memory limit, using the full on-disk weight byte count for each.
-* Evict only *idle* resident models (no in-flight inference) when room is
-  needed; if the request still does not fit, report "busy".
+* Evict only *idle* resident models (no in-flight inference and no pending
+  waiter) when room is needed; if the request still does not fit, report
+  "busy".
 * Share a single in-flight load between concurrent requests for the same
   not-yet-resident model, without blocking inference on other models.
+* Hand a completed load over to its waiters without an eviction gap: every
+  waiter pre-claims an in-flight slot at the moment the model becomes
+  resident, so the model can never look idle while requests are still
+  waiting to attach to it.
 * Propagate load failures to every waiter of that model and release the
   reserved bytes so a later request can retry.
 
@@ -91,8 +96,19 @@ class _ResidentEntry:
     name: str
     classifier: LinearClassifier
     size_bytes: int
-    inflight: int = 0  # number of in-flight inference calls using this model
+    inflight: int = 0  # in-flight inferences plus pre-claimed waiter slots
     last_used: float = field(default_factory=time.monotonic)
+
+
+@dataclass
+class _LoadState:
+    """Bookkeeping for one shared load and its waiting requests."""
+
+    name: str
+    path: Path
+    size: int
+    task: asyncio.Task | None = None
+    waiters: int = 0  # requests parked on ``task``, including the loader
 
 
 class ModelManager:
@@ -104,7 +120,7 @@ class ModelManager:
         self._dir = Path(model_dir)
         self._limit = int(memory_limit_bytes)
         self._resident: dict[str, _ResidentEntry] = {}
-        self._loading: dict[str, asyncio.Task] = {}
+        self._loading: dict[str, _LoadState] = {}
         self._used_bytes = 0       # full weight bytes of resident models
         self._reserved_bytes = 0   # full weight bytes of models being loaded
         self._lock = asyncio.Lock()
@@ -136,6 +152,8 @@ class ModelManager:
                     {
                         "name": e.name,
                         "size_bytes": e.size_bytes,
+                        # Pre-claimed waiter slots are included here, so the
+                        # entry never looks idle while a handoff is pending.
                         "inflight": e.inflight,
                     }
                     for e in self._resident.values()
@@ -177,10 +195,12 @@ class ModelManager:
         return path
 
     async def _acquire(self, name: str) -> _ResidentEntry:
-        """Return a resident entry with its inflight count incremented.
+        """Return a resident entry with an in-flight slot held for the caller.
 
-        Concurrent requests for a non-resident model share one load task;
-        waiters re-attach to the resident entry once the load completes.
+        Concurrent requests for a non-resident model share one load task.
+        When the load completes, every waiter's slot is pre-claimed on the
+        new resident entry *before* any waiter can re-enter this coroutine,
+        so the entry is never evictable while a handoff is pending.
         """
         while True:
             async with self._lock:
@@ -188,25 +208,68 @@ class ModelManager:
                 if entry is not None:
                     entry.inflight += 1
                     return entry
-                task = self._loading.get(name)
-                if task is None:
+                state = self._loading.get(name)
+                if state is None:
                     # We become the loader for this model.
                     path = self._weight_path(name)
                     size = path.stat().st_size  # full weight bytes
                     self._evict_idle_locked(size, incoming=name)
                     self._reserved_bytes += size
-                    task = asyncio.create_task(self._load(name, path, size))
-                    task.add_done_callback(self._consume_load_result)
-                    self._loading[name] = task
-            # Wait outside the lock. shield() keeps the shared load running
-            # even if this particular waiter is cancelled.
-            await asyncio.shield(task)
-            # Loaded (or another waiter finished it): loop to attach to the
-            # resident entry. Load failures raise ModelLoadError out of the
-            # shield to every waiter.
+                    state = _LoadState(
+                        name=name, path=path, size=size, task=None, waiters=1
+                    )
+                    state.task = asyncio.create_task(self._load(state))
+                    state.task.add_done_callback(self._consume_load_result)
+                    self._loading[name] = state
+                else:
+                    # Attach to the shared load as an additional waiter.
+                    state.waiters += 1
+
+            # ``left`` makes the waiter-accounting decrement exactly-once,
+            # even if cancellation strikes during the handoff lock.
+            left = False
+            try:
+                # Wait outside the lock. shield() keeps the shared load
+                # running even if this particular waiter is cancelled.
+                await asyncio.shield(state.task)
+                # Load succeeded. Our in-flight slot was already counted
+                # when the resident entry was created; hand over from the
+                # waiter count and attach to the entry.
+                async with self._lock:
+                    state.waiters -= 1
+                    left = True
+                    entry = self._resident[name]
+                return entry
+            except asyncio.CancelledError:
+                # Only this waiter is revoked; the shared load and the other
+                # waiters continue unaffected.
+                async with self._lock:
+                    if not left:
+                        state.waiters -= 1
+                    resident = self._resident.get(name)
+                    if resident is not None:
+                        # The load completed and had pre-claimed our slot:
+                        # give it back so the model can become idle once
+                        # everyone else has finished. If the entry does not
+                        # exist yet, no slot was ever pre-claimed.
+                        resident.inflight -= 1
+                raise
+            except Exception:
+                # Load failure: no slot was ever pre-claimed. The shared
+                # load already released its reservation; just leave the
+                # waiter group and let the error propagate to this caller.
+                async with self._lock:
+                    if not left:
+                        state.waiters -= 1
+                raise
 
     def _evict_idle_locked(self, needed: int, incoming: str) -> None:
-        """Evict LRU idle models until ``needed`` bytes fit, else raise Busy."""
+        """Evict LRU idle models until ``needed`` bytes fit, else raise Busy.
+
+        An entry counts as busy (non-evictable) while it has in-flight
+        inferences *or* pre-claimed slots of waiters whose load just
+        completed and have not attached yet.
+        """
         while self._used_bytes + self._reserved_bytes + needed > self._limit:
             idle = [e for e in self._resident.values() if e.inflight == 0]
             if not idle:
@@ -225,7 +288,8 @@ class ModelManager:
             self._used_bytes -= victim.size_bytes
             del self._resident[victim.name]
 
-    async def _load(self, name: str, path: Path, size: int) -> _ResidentEntry:
+    async def _load(self, state: _LoadState) -> _ResidentEntry:
+        name, path, size = state.name, state.path, state.size
         try:
             classifier = await asyncio.to_thread(LinearClassifier.from_npz, path)
         except Exception as exc:
@@ -239,10 +303,22 @@ class ModelManager:
             self._reserved_bytes -= size
             self._used_bytes += size
             entry = _ResidentEntry(
-                name=name, classifier=classifier, size_bytes=size
+                name=name,
+                classifier=classifier,
+                size_bytes=size,
+                # Pre-claim one in-flight slot per waiter. The entry is born
+                # busy: until every waiter has attached and finished, any
+                # contender that would have to evict it gets BusyError
+                # instead of stealing a model that still has work pending.
+                inflight=state.waiters,
             )
             self._resident[name] = entry
-        logger.info("model %r is now resident (%d bytes)", name, size)
+        logger.info(
+            "model %r is now resident (%d bytes, %d waiter slot(s) pre-claimed)",
+            name,
+            size,
+            entry.inflight,
+        )
         return entry
 
     @staticmethod
