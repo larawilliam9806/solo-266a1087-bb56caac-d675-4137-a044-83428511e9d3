@@ -1,0 +1,26 @@
+services:
+  inference:
+    build: .
+    image: shared-inference:latest
+    ports:
+      - "8000:8000"
+    environment:
+      # Memory budget for resident + loading model weights (bytes).
+      # The three demo models total ~1.5 MB; 64 MiB fits all of them.
+      # Set it below one model's size to see 503 "busy", or between one
+      # and two models to watch LRU eviction of idle models.
+      MEMORY_LIMIT_BYTES: "67108864"
+      MODEL_DIR: /data/weights
+    # To serve your own weights instead of the baked-in demo ones:
+    # volumes:
+    #   - ./weights:/data/weights:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"
+      interval: 30s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
